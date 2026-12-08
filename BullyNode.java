@@ -20,8 +20,6 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
-import static java.rmi.server.LogStream.log;
-
 public class BullyNode {
     // Static cluster topology (Service Discovery substitute)
     private static final Map<Integer, Integer> CLUSTER_PORTS = Map.of(
@@ -31,40 +29,34 @@ public class BullyNode {
             4, 8004,
             5, 8005
     );
+    private static final List<Integer> WORKER_PORTS = List.of(9001, 9002, 9003);
+    private final Map<Integer, Long> lastSpawnMs = new ConcurrentHashMap<>();
 
     // Production timing constants (tuned with jitter to avoid election storms)
     private static final int RPC_TIMEOUT_MS = 1000;
     private static final int HEARTBEAT_INTERVAL_MS = 1000;
     private static final int LEADER_LEASE_TIMEOUT_MS = 3200;
     private static final int COORDINATOR_WAIT_MS = 2500;
+    private static final long WORKER_SPAWN_COOLDOWN_MS = 3000;
 
     private final int nodeId;
     private final int port;
-    private final HttpClient httpClient; //Allows the node to send HTTP Request to another node
+    private final HttpClient httpClient; // Allows the node to send HTTP requests to another node
     private final ScheduledExecutorService scheduler;
-    //ScheduledExecutorService is an interface in Java related to thread management.
-    //It executes tasks either immediately or when thread becomes available
-    //Creates a scheduled thread pool with worker threads
-    //We need this because let's say Node 3 is the current leader.
-    //Other nodes wants to periodically check if the leader is alive or not. That's called the heartbeat mechanism
+    // ScheduledExecutorService manages periodic tasks (heartbeats, lease checks, and election retry timers)
     private final ExecutorService workerPool;
-    //ExecutorService is a Java Interface that manages a pool of threads and executes submitted tasks using those threads
-    //instead of creating tasks ourselves, submit the task to the executor.
-    //ExecutorService executes tasks either immediately or when threads become available
+    // ExecutorService manages worker threads for handling incoming HTTP RPCs and parallel election calls
 
     // Volatile / Atomic state shared across HTTP threads and scheduler threads
     private final AtomicInteger currentLeaderId = new AtomicInteger(-1);
-    //Atomic Integer is a Java Class that allows multiple threads to safely read and update an Integer without requiring us to manually synchronize every operation.
+    // AtomicInteger allows multiple threads to safely read and update an int without manual synchronization
     private final AtomicLong currentTerm = new AtomicLong(0);
-    //A term is monotonically increasing number representing an election generation
-    //Important distributed-systems distinction: Terms are especially associated with consensus algorithms such as Raft.
+    // A term is a monotonically increasing number representing an election generation (fencing token)
     private final AtomicBoolean inElection = new AtomicBoolean(false);
-    //checks if the current node is participating in election
+    // Tracks whether this node is currently participating in an election
     private volatile long lastLeaderHeartbeatMs = System.currentTimeMillis();
-    //volatile ensures that a write to this variable immeditely visible to subsequent threads
-    //reads observe the latest value according to the Java Memory Model's volatile ordering rules
-    //Appropriate memory-ordering guarantees are established around volatile reads and writes
-    //Basically: When one threads updates this variable, other threads reading it will see the update rather than relying on stale cached value
+    // volatile ensures writes are immediately visible to other threads per the Java Memory Model
+
     public BullyNode(int nodeId) {
         this.nodeId = nodeId;
         this.port = CLUSTER_PORTS.get(nodeId);
@@ -77,12 +69,8 @@ public class BullyNode {
     }
 
     public void start() throws IOException {
+        // Lightweight built-in HTTP server; backlog 0 uses the OS default incoming connection queue size
         HttpServer server = HttpServer.create(new InetSocketAddress(port), 0);
-        //It's a java class that allows you to create lightweight http server in Java application
-        //InetSocketAddress represents a network address consisting of an IP address/hostname and port
-        //The second parameter is backlog with the InetSocketAddress
-        //Backlog means Number of incoming requests that can wait in operating system's queue while the other server is unable to accept them immediately
-
         server.setExecutor(workerPool);
 
         server.createContext("/election", this::handleElectionRequest);
@@ -91,12 +79,11 @@ public class BullyNode {
 
         log("Started on port " + port + ". Joining cluster...");
 
-        // Initiate election immediately on boot/recovery
-        scheduler.execute(this::startElection);
+        // Initiate election immediately on boot/recovery on workerPool so scheduler stays non-blocking
+        workerPool.execute(this::startElection);
 
         // Start periodic heartbeat / lease monitor with slight random jitter
         int jitter = ThreadLocalRandom.current().nextInt(0, 300);
-        //ThreadLocalRandom is a random number generator fir multiple threads
         scheduler.scheduleAtFixedRate(
                 this::heartbeatTick,
                 HEARTBEAT_INTERVAL_MS + jitter,
@@ -104,7 +91,8 @@ public class BullyNode {
                 TimeUnit.MILLISECONDS
         );
     }
-//1. Election Engine (Parallel Fan out)
+
+    // 1. Election Engine (Parallel Fan-Out)
     private void startElection() {
         if (!inElection.compareAndSet(false, true)) {
             return; // Already running an election
@@ -145,7 +133,7 @@ public class BullyNode {
                 if (inElection.get() && currentLeaderId.get() <= this.nodeId) {
                     log("Timed out waiting for COORDINATOR (candidate may have crashed). Retrying...");
                     inElection.set(false);
-                    startElection();
+                    workerPool.execute(this::startElection);
                 }
             }, COORDINATOR_WAIT_MS + waitJitter, TimeUnit.MILLISECONDS);
         }
@@ -153,10 +141,11 @@ public class BullyNode {
 
     private void declareVictory(long electionTerm) {
         currentLeaderId.set(this.nodeId);
-        currentTerm.set(Math.max(currentTerm.get(), electionTerm));
+        currentTerm.updateAndGet(t -> Math.max(t, electionTerm));
         inElection.set(false);
-        log("BECAME LEADER (Term " + currentTerm.get() + ") ");
+        log("*** BECAME LEADER (Term " + currentTerm.get() + ") ***");
         broadcastCoordinator();
+        monitorWorkers();
     }
 
     private void broadcastCoordinator() {
@@ -169,14 +158,14 @@ public class BullyNode {
                 ));
     }
 
-//2. heartbeat and failure detection loop
-
+    // 2. Heartbeat, Failure Detection & Auto-Healing Loop
     private void heartbeatTick() {
         int leader = currentLeaderId.get();
 
         if (leader == this.nodeId) {
-            // Leader pushes periodic heartbeats to maintain its lease on followers
+            // Leader pushes periodic heartbeats and ensures all backend workers stay healthy
             broadcastCoordinator();
+            monitorWorkers();
             return;
         }
 
@@ -185,15 +174,14 @@ public class BullyNode {
             if (leader == -1 || silenceDuration > LEADER_LEASE_TIMEOUT_MS) {
                 log("Leader Node-" + leader + " missed lease (" + silenceDuration + "ms). Triggering failover!");
                 currentLeaderId.set(-1);
-                startElection();
+                workerPool.execute(this::startElection);
             }
         }
     }
 
-    //3. HTTP RPC Handlers
+    // 3. HTTP RPC Handlers
     private void handleElectionRequest(HttpExchange exchange) throws IOException {
-        //when another nodes sends an HTTP request to your HTTP server, Java creates an HTTP Exchange Object representing that communication
-        //Basically HttpExchange is an object through which server reads an incomning request and sends a response back
+        // HttpExchange represents an incoming HTTP request and its corresponding response channel
         Map<String, String> params = parseQuery(exchange.getRequestURI().getQuery());
         int senderId = Integer.parseInt(params.getOrDefault("from", "-1"));
         long incomingTerm = Long.parseLong(params.getOrDefault("term", "0"));
@@ -205,7 +193,7 @@ public class BullyNode {
 
         // Take over the election if we outrank the sender
         if (this.nodeId > senderId) {
-            scheduler.execute(this::startElection);
+            workerPool.execute(this::startElection);
         }
     }
 
@@ -217,7 +205,7 @@ public class BullyNode {
         // If a lower-ID node tries to claim leadership while we are alive, bully it!
         if (announcedLeader < this.nodeId) {
             sendResponse(exchange, 409, "OUTRANKED");
-            scheduler.execute(this::startElection);
+            workerPool.execute(this::startElection);
             return;
         }
 
@@ -239,7 +227,54 @@ public class BullyNode {
         sendResponse(exchange, 200, "ACK");
     }
 
-    //4. Network and utility helpers
+    // 4. Data-Plane Worker Monitoring & Auto-Respawn
+    private void monitorWorkers() {
+        for (int workerPort : WORKER_PORTS) {
+            URI healthUri = URI.create("http://localhost:" + workerPort + "/health");
+            HttpRequest req = HttpRequest.newBuilder()
+                    .uri(healthUri)
+                    .timeout(Duration.ofMillis(500))
+                    .GET()
+                    .build();
+
+            httpClient.sendAsync(req, HttpResponse.BodyHandlers.discarding())
+                    .thenApply(res -> res.statusCode() == 200)
+                    .exceptionally(ex -> false)
+                    .thenAccept(isHealthy -> {
+                        if (!isHealthy && currentLeaderId.get() == this.nodeId) {
+                            respawnWorker(workerPort);
+                        }
+                    });
+        }
+    }
+
+    private void respawnWorker(int workerPort) {
+        long now = System.currentTimeMillis();
+        AtomicBoolean shouldSpawn = new AtomicBoolean(false);
+
+        // Atomic cooldown check prevents concurrent health callbacks from double-spawning a worker
+        lastSpawnMs.compute(workerPort, (portKey, previousAttempt) -> {
+            if (previousAttempt == null || now - previousAttempt >= WORKER_SPAWN_COOLDOWN_MS) {
+                shouldSpawn.set(true);
+                return now;
+            }
+            return previousAttempt;
+        });
+
+        if (!shouldSpawn.get()) return;
+
+        try {
+            log("Worker-" + workerPort + " is DOWN. Spawning replacement process...");
+            String classpath = System.getProperty("java.class.path", ".");
+            new ProcessBuilder("java", "-cp", classpath, "WorkerServer", String.valueOf(workerPort))
+                    .inheritIO() // Streams the worker's logs directly into the leader's terminal
+                    .start();
+        } catch (IOException e) {
+            log("Failed to spawn Worker-" + workerPort + ": " + e.getMessage());
+        }
+    }
+
+    // 5. Network and Utility Helpers
     private CompletableFuture<Boolean> sendRpcAsync(int targetId, String pathAndQuery) {
         int targetPort = CLUSTER_PORTS.get(targetId);
         URI uri = URI.create("http://localhost:" + targetPort + pathAndQuery);
